@@ -772,6 +772,9 @@ def load_checkpoint(model, optimizer, path, load_only_params=True, ignore_module
         else:
             print('%s loaded' % key)
 
+        if key == 'diffusion' and state.get('sigma_data') is not None:
+            target.diffusion.sigma_data = float(state['sigma_data'])
+
     if not load_only_params:
         epoch = state["epoch"]
         iters = state["iters"]

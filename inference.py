@@ -12,6 +12,7 @@ import os
 # load packages
 import random
 import yaml
+import numpy as np
 import torchaudio
 import librosa
 from munch import Munch
@@ -54,8 +55,13 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
 class StyleTTS2Model:
-    def __init__(self, config_path='', weights_path = '', device="cpu"):
+    def __init__(self, config_path='', weights_path = '', device="cpu", sigma_data=None, seed=0):
+        '''
+        sigma_data: overrides the value stored in the checkpoint / config (see also estimate_sigma_data).
+        seed: seed of the style noise. It is drawn on the CPU, so a seed gives the same style on every device.
+        '''
         self.tokenizer = TextCleaner()
+        self.generator = torch.Generator('cpu').manual_seed(seed)
 
         self.config = recursive_munch(yaml.safe_load(open(config_path, encoding='utf-8')))
 
@@ -164,6 +170,20 @@ class StyleTTS2Model:
         _ = [self.model[key].eval() for key in self.model]
         _ = [self.model[key].to(device) for key in self.model]
 
+        # sigma_data must be the value the style denoiser was trained with: if it is too small, the sampled styles
+        # are too short and the speech gets noisy / blurry.
+        dist = args.diffusion.dist
+        if sigma_data is None:
+            sigma_data = params_whole.get('sigma_data')
+        if sigma_data is None:
+            sigma_data = dist.sigma_data
+            if dist.get('estimate_sigma_data', False):
+                print("WARNING: no sigma_data in the checkpoint, using %s from the config%s. A wrong value makes the speech "
+                      "noisy; estimate_sigma_data() / -r computes it from the training recordings."
+                      % (sigma_data, " (the untrained placeholder!)" if sigma_data == 0.2 else ""))
+        diffusion.diffusion.sigma_data = float(sigma_data)
+        print('sigma_data: %.4f' % float(sigma_data))
+
         self.computed_styles={}
 
         self.multispeaker=self.config['model_params']['multispeaker']
@@ -177,6 +197,30 @@ class StyleTTS2Model:
                 clamp=False
             )
         
+    def estimate_sigma_data(self, paths):
+        '''
+        Compute sigma_data as in training, from (some of) the training recordings, and use it.
+        For checkpoints that were saved without it.
+        '''
+        stds = []
+        for path in paths:
+            wave, _ = librosa.load(path, sr=24000)
+            mel_tensor = preprocess(np.pad(wave, 5000)).to(device).unsqueeze(1)  # padded as in meldataset.py
+            if mel_tensor.shape[-1] < 80: continue  # too short for the style encoders
+            with torch.no_grad():
+                style = torch.cat([self.model.style_encoder(mel_tensor), self.model.predictor_encoder(mel_tensor)], dim=1)
+            stds.append(style.std(dim=-1).item())
+        assert stds, "All recordings are too short"
+        sigma_data = float(np.mean(stds))
+        self.model.diffusion.diffusion.sigma_data = sigma_data
+        print('sigma_data: %.4f (estimated from %d recordings)' % (sigma_data, len(stds)))
+        return sigma_data
+
+    def sample_style(self, bert_dur, diffusion_steps=5, embedding_scale=1, **kwargs):
+        noise = torch.randn(1, 1, 2 * self.config.model_params.style_dim, generator=self.generator)
+        return self.sampler(noise=noise.to(bert_dur.device), embedding=bert_dur, embedding_scale=embedding_scale,
+                            num_steps=diffusion_steps, generator=self.generator, **kwargs).squeeze(1)
+
     def compute_style(self, path):
         if path in self.computed_styles: return self.computed_styles[path]      ## Only compute styles once
         wave, sr = librosa.load(path, sr=24000)
@@ -214,12 +258,8 @@ class StyleTTS2Model:
             bert_dur = self.model.bert(tokens_tensors, attention_mask=(~text_mask).int())
             d_en = self.model.bert_encoder(bert_dur).transpose(-1, -2)
 
-            s_pred = self.sampler(noise = torch.randn((1, 256)).unsqueeze(1).to(device),
-                                            embedding=bert_dur,
-                                            embedding_scale=embedding_scale,
-                                                features=ref_s, # reference from the same speaker as the embedding
-                                                num_steps=diffusion_steps).squeeze(1)
-
+            # reference from the same speaker as the embedding
+            s_pred = self.sample_style(bert_dur, diffusion_steps, embedding_scale, features=ref_s)
 
             if s_prev is not None:
             # convex combination of previous and current style
@@ -294,9 +334,7 @@ class StyleTTS2Model:
             bert_dur = self.model.bert(tokens_tensors, attention_mask=(~text_mask).int())
             d_en = self.model.bert_encoder(bert_dur).transpose(-1, -2) 
 
-            s_pred = self.sampler(noise = torch.randn(1,1,256).to(device), 
-                embedding=bert_dur[0].unsqueeze(0), num_steps=diffusion_steps,
-                embedding_scale=embedding_scale).squeeze(0)
+            s_pred = self.sample_style(bert_dur, diffusion_steps, embedding_scale)
 
             if s_prev is not None:
                 # convex combination of previous and current style
@@ -339,10 +377,18 @@ if __name__ == '__main__':
     parser.add_argument("-t",type=str,help="Text to synthesize",required=True)
     parser.add_argument("-s",type=float,help="Speech rate",default=1.,required=False)
     parser.add_argument("-ap",type=str,help="Path to an audio prompt for multispeaker models",default=None,required=False)
+    parser.add_argument("-r",type=str,help="Folder with training recordings (.wav) to estimate sigma_data from, for checkpoints saved without it",default=None,required=False)
+    parser.add_argument("--sigma-data",type=float,help="Override sigma_data",default=None,required=False)
+    parser.add_argument("--seed",type=int,help="Seed of the sampled style",default=0,required=False)
     parser.add_argument("-o",type=str,help="Output the speech to",default="output.wav",required=False)
     args=parser.parse_args()
 
-    model=StyleTTS2Model(config_path=args.c, weights_path=args.w, device=device)
+    model=StyleTTS2Model(config_path=args.c, weights_path=args.w, device=device, sigma_data=args.sigma_data, seed=args.seed)
+    if args.r is not None:
+        import glob
+        recordings = sorted(glob.glob(os.path.join(args.r, "**", "*.wav"), recursive=True))
+        assert recordings, "No .wav files in %s" % args.r
+        model.estimate_sigma_data(random.sample(recordings, min(100, len(recordings))))
     if model.multispeaker: assert args.ap is not None,"An audio prompt is needed for a multispeaker model."
 
     text = args.t.strip()
