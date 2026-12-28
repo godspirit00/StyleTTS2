@@ -100,6 +100,11 @@ class JDCNet(nn.Module):
         return self.pool_block[2](poolblock_out)
         
     def forward(self, x):
+        # Always in fp32: the F0 values are training targets, bf16 rounds them to 1-2 Hz.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return self._forward(x)
+
+    def _forward(self, x):
         """
         Returns:
             classification_prediction, detection_prediction

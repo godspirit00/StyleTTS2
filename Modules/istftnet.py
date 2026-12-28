@@ -291,10 +291,11 @@ class SourceModuleHnNSF(torch.nn.Module):
         Sine_source (batchsize, length, 1)
         noise_source (batchsize, length 1)
         """
-        # source for harmonic branch
-        with torch.no_grad():
-            sine_wavs, uv, _ = self.l_sin_gen(x)
-        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+        # source for harmonic branch (always in fp32: bf16 rounding adds noise to it)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            with torch.no_grad():
+                sine_wavs, uv, _ = self.l_sin_gen(x.float())
+            sine_merge = self.l_tanh(self.l_linear(sine_wavs))
 
         # source for noise branch, in the same shape as uv
         noise = torch.randn_like(uv) * self.sine_amp / 3

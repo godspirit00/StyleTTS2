@@ -726,7 +726,8 @@ def run(config_path, finetune=False):
                 'iters': iters,
                 'val_loss': loss_test / iters_test,
                 'epoch': epoch,
-                'sigma_data': float(diffusion.sigma_data),  # needed to sample styles
+                # needed to sample styles (just the placeholder before diff_epoch)
+                'sigma_data': float(diffusion.sigma_data) if diff else None,
             }
             save_path = osp.join(log_dir, 'epoch_2nd_%05d.pth' % epoch)
             torch.save(state, save_path)

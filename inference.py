@@ -12,7 +12,6 @@ import os
 # load packages
 import random
 import yaml
-import numpy as np
 import torchaudio
 import librosa
 from munch import Munch
@@ -24,6 +23,7 @@ global_phonemizer = phonemizer.backend.EspeakBackend(language='en-us', preserve_
 from nltk.tokenize import word_tokenize, sent_tokenize
 
 from models import *
+from models import _strip_module_prefix
 from text_utils import TextCleaner
 from Utils.PLBERT.util import CustomAlbert as PlBert
 
@@ -151,21 +151,13 @@ class StyleTTS2Model:
 
 
         for key in self.model:
-            if key in params:
-                print('%s loaded' % key)
-                try:
-                    self.model[key].load_state_dict(params[key])
-                except:
-                    from collections import OrderedDict
-                    state_dict = params[key]
-                    new_state_dict = OrderedDict()
-                    for k, v in state_dict.items():
-                        name = k[7:] # remove `module.`
-                        new_state_dict[name] = v
-                    # load params
-                    self.model[key].load_state_dict(new_state_dict, strict=False)
-        #             except:
-        #                 _load(params[key], model[key])
+            # Weights that are not in the checkpoint would silently keep their random initialisation.
+            missing, _ = self.model[key].load_state_dict(_strip_module_prefix(params.get(key, {})), strict=False)
+            missing = [k for k in missing if not k.endswith('position_ids')]  # depends on the transformers version
+            if missing:
+                raise RuntimeError("%d weights of %s are not in the checkpoint (%s, ...): the config does not match it, "
+                                   "check model_params (e.g. multispeaker)" % (len(missing), key, missing[0]))
+            print('%s loaded' % key)
 
         _ = [self.model[key].eval() for key in self.model]
         _ = [self.model[key].to(device) for key in self.model]
@@ -179,7 +171,7 @@ class StyleTTS2Model:
             sigma_data = dist.sigma_data
             if dist.get('estimate_sigma_data', False):
                 print("WARNING: no sigma_data in the checkpoint, using %s from the config%s. A wrong value makes the speech "
-                      "noisy; estimate_sigma_data() / -r computes it from the training recordings."
+                      "noisy; compute_sigma_data.py computes it from the training recordings and saves it in the checkpoint."
                       % (sigma_data, " (the untrained placeholder!)" if sigma_data == 0.2 else ""))
         diffusion.diffusion.sigma_data = float(sigma_data)
         print('sigma_data: %.4f' % float(sigma_data))
@@ -202,18 +194,10 @@ class StyleTTS2Model:
         Compute sigma_data as in training, from (some of) the training recordings, and use it.
         For checkpoints that were saved without it.
         '''
-        stds = []
-        for path in paths:
-            wave, _ = librosa.load(path, sr=24000)
-            mel_tensor = preprocess(np.pad(wave, 5000)).to(device).unsqueeze(1)  # padded as in meldataset.py
-            if mel_tensor.shape[-1] < 80: continue  # too short for the style encoders
-            with torch.no_grad():
-                style = torch.cat([self.model.style_encoder(mel_tensor), self.model.predictor_encoder(mel_tensor)], dim=1)
-            stds.append(style.std(dim=-1).item())
-        assert stds, "All recordings are too short"
-        sigma_data = float(np.mean(stds))
+        from compute_sigma_data import compute_sigma_data
+        sigma_data = compute_sigma_data(self.model.style_encoder, self.model.predictor_encoder, paths, device)
         self.model.diffusion.diffusion.sigma_data = sigma_data
-        print('sigma_data: %.4f (estimated from %d recordings)' % (sigma_data, len(stds)))
+        print('sigma_data: %.4f (computed from %d recordings)' % (sigma_data, len(paths)))
         return sigma_data
 
     def sample_style(self, bert_dur, diffusion_steps=5, embedding_scale=1, **kwargs):
