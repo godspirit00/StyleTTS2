@@ -220,6 +220,18 @@ def build_model(config_path, weights_path, plbert_dir):
                 model[key].load_state_dict(sd, strict=False)
             print("%s loaded" % key)
 
+    # sigma_data must be the value the style denoiser was trained with. It becomes a constant in diffusion.onnx.
+    dist = args.diffusion.dist
+    sigma_data = params_whole.get("sigma_data")
+    if sigma_data is None:
+        sigma_data = dist.sigma_data
+        if dist.get("estimate_sigma_data", False):
+            print("WARNING: no sigma_data in the checkpoint, using %s from the config%s. A wrong value makes the speech "
+                  "noisy; compute_sigma_data.py computes it from the training recordings and saves it in the checkpoint."
+                  % (sigma_data, " (the untrained placeholder!)" if sigma_data == 0.2 else ""))
+    diffusion.diffusion.sigma_data = float(sigma_data)
+    print("sigma_data: %.4f" % float(sigma_data))
+
     for key in model:
         model[key].eval()
         model[key].to("cpu")
