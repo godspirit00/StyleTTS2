@@ -340,6 +340,17 @@ class KarrasSchedule(Schedule):
 """ Samplers """
 
 
+def randn_like(x: Tensor, generator: Optional[torch.Generator] = None) -> Tensor:
+    """``torch.randn_like`` that can draw from an explicit generator.
+
+    CPU and CUDA generators produce different numbers for the same seed, so
+    noise drawn on the device makes the sampled style depend on the hardware.
+    With a CPU ``generator`` it is the same everywhere."""
+    if generator is None:
+        return torch.randn_like(x)
+    return torch.randn(x.shape, generator=generator, device=generator.device).to(x)
+
+
 class Sampler(nn.Module):
 
     diffusion_types: List[Type[Diffusion]] = []
@@ -494,7 +505,14 @@ class ADPM2Sampler(Sampler):
         sigma_mid = ((sigma ** (1 / r) + sigma_down ** (1 / r)) / 2) ** r
         return sigma_up, sigma_down, sigma_mid
 
-    def step(self, x: Tensor, fn: Callable, sigma: float, sigma_next: float) -> Tensor:
+    def step(
+        self,
+        x: Tensor,
+        fn: Callable,
+        sigma: float,
+        sigma_next: float,
+        generator: Optional[torch.Generator] = None,
+    ) -> Tensor:
         # Sigma steps
         sigma_up, sigma_down, sigma_mid = self.get_sigmas(sigma, sigma_next)
         # Derivative at sigma (∂x/∂sigma)
@@ -506,16 +524,21 @@ class ADPM2Sampler(Sampler):
         # Denoise to next
         x = x + d_mid * (sigma_down - sigma)
         # Add randomness
-        x_next = x + torch.randn_like(x) * sigma_up
+        x_next = x + randn_like(x, generator) * sigma_up
         return x_next
 
     def forward(
-        self, noise: Tensor, fn: Callable, sigmas: Tensor, num_steps: int
+        self,
+        noise: Tensor,
+        fn: Callable,
+        sigmas: Tensor,
+        num_steps: int,
+        generator: Optional[torch.Generator] = None,
     ) -> Tensor:
         x = sigmas[0] * noise
         # Denoise to sample
         for i in range(num_steps - 1):
-            x = self.step(x, fn=fn, sigma=sigmas[i], sigma_next=sigmas[i + 1])  # type: ignore # noqa
+            x = self.step(x, fn=fn, sigma=sigmas[i], sigma_next=sigmas[i + 1], generator=generator)  # type: ignore # noqa
         return x
 
     def inpaint(
@@ -571,7 +594,11 @@ class DiffusionSampler(nn.Module):
         assert diffusion.alias in [t.alias for t in sampler.diffusion_types], message
 
     def forward(
-        self, noise: Tensor, num_steps: Optional[int] = None, **kwargs
+        self,
+        noise: Tensor,
+        num_steps: Optional[int] = None,
+        generator: Optional[torch.Generator] = None,
+        **kwargs,
     ) -> Tensor:
         device = noise.device
         num_steps = default(num_steps, self.num_steps)  # type: ignore
@@ -581,7 +608,8 @@ class DiffusionSampler(nn.Module):
         # Append additional kwargs to denoise function (used e.g. for conditional unet)
         fn = lambda *a, **ka: self.denoise_fn(*a, **{**ka, **kwargs})  # noqa
         # Sample using sampler
-        x = self.sampler(noise, fn=fn, sigmas=sigmas, num_steps=num_steps)
+        extra = {} if generator is None else {"generator": generator}
+        x = self.sampler(noise, fn=fn, sigmas=sigmas, num_steps=num_steps, **extra)
         x = x.clamp(-1.0, 1.0) if self.clamp else x
         return x
 

@@ -255,8 +255,7 @@ def run(config_path, finetune=False):
     best_loss = float('inf')  # best test loss
     stft_loss = MultiResolutionSTFTLoss().to(device)
 
-    # running estimate of sigma_data (mean of the batch-wise std estimates)
-    sigma_sum, sigma_count = 0.0, 0
+    diffusion = model.diffusion.module.diffusion
 
     slmadv_params = Munch(config['slmadv_params'])
     slmadv = SLMAdversarialLoss(model, wl, sampler,
@@ -309,6 +308,12 @@ def run(config_path, finetune=False):
         steps_in_epoch = max(1, len(train_dataloader))
         n_nonfinite = 0
         n_slm = n_slm_skipped = 0
+        # sigma_data estimate of this epoch (mean of the batch-wise estimates).
+        # It must not be averaged over the whole run as in the original: the
+        # styles drift while the style encoder is trained, and sampling with a
+        # sigma_data that is x% too small gives styles that are ~x% too short,
+        # which the decoder renders with static noise.
+        sigma_sum, sigma_count = 0.0, 0
         for i, batch in enumerate(train_dataloader):
             lr_sched.set_progress(epoch + min(i / steps_in_epoch, 1.0))
             mel_input_length = None
@@ -363,9 +368,10 @@ def run(config_path, finetune=False):
                     num_steps = np.random.randint(*diff_steps)
                     if model_params.diffusion.dist.estimate_sigma_data:
                         sigma = s_trg.std(axis=-1).mean().item()  # batch-wise std estimation
-                        model.diffusion.module.diffusion.sigma_data = sigma
-                        sigma_sum += sigma
-                        sigma_count += 1
+                        if np.isfinite(sigma):
+                            diffusion.sigma_data = sigma
+                            sigma_sum += sigma
+                            sigma_count += 1
 
                     with amp.autocast():
                         noise = torch.randn_like(s_trg).unsqueeze(1)
@@ -383,7 +389,7 @@ def run(config_path, finetune=False):
                                               embedding_scale=1,
                                               embedding_mask_proba=0.1,
                                               num_steps=num_steps).squeeze(1)
-                            loss_diff = model.diffusion.module.diffusion(s_trg.unsqueeze(1), embedding=bert_dur).mean()  # EDM loss
+                            loss_diff = diffusion(s_trg.unsqueeze(1), embedding=bert_dur).mean()  # EDM loss
                         loss_sty = F.l1_loss(s_preds.float(), s_trg)  # style reconstruction loss
                 else:
                     loss_sty = 0
@@ -612,6 +618,11 @@ def run(config_path, finetune=False):
                         '(utterances or predicted OOD speech shorter than slmadv_params.min_len)'
                         % (epoch + 1, n_slm, n_slm_skipped))
 
+        if sigma_count > 0:
+            diffusion.sigma_data = sigma_sum / sigma_count  # used below and saved
+            logger.info('Epoch %d: sigma_data %.4f' % (epoch + 1, diffusion.sigma_data))
+            writer.add_scalar('train/sigma_data', diffusion.sigma_data, epoch + 1)
+
         # ------------------------------------------------------------------
         # Validation (batch size 1, whole utterances)
         # ------------------------------------------------------------------
@@ -715,6 +726,8 @@ def run(config_path, finetune=False):
                 'iters': iters,
                 'val_loss': loss_test / iters_test,
                 'epoch': epoch,
+                # needed to sample styles (just the placeholder before diff_epoch)
+                'sigma_data': float(diffusion.sigma_data) if diff else None,
             }
             save_path = osp.join(log_dir, 'epoch_2nd_%05d.pth' % epoch)
             torch.save(state, save_path)
@@ -722,7 +735,7 @@ def run(config_path, finetune=False):
             # if estimate sigma, save the estimated sigma (only once it exists;
             # the original wrote NaN here before the diffusion epoch)
             if model_params.diffusion.dist.estimate_sigma_data and sigma_count > 0:
-                config['model_params']['diffusion']['dist']['sigma_data'] = float(sigma_sum / sigma_count)
+                config['model_params']['diffusion']['dist']['sigma_data'] = float(diffusion.sigma_data)
 
                 with open(osp.join(log_dir, osp.basename(config_path)), 'w') as outfile:
                     yaml.dump(config, outfile, default_flow_style=True)
