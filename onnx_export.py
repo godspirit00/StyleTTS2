@@ -383,6 +383,8 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
     torch.manual_seed(0)
     tokens = torch.randint(1, args.n_token, (1, n), dtype=torch.long)
 
+    # dynamo=False: the default exporter since PyTorch 2.9 matches dynamic_axes to the inputs by position, so it fails on
+    # the decoder, where s and ref have none.
     # ---- 1. encoder ----
     enc = EncoderONNX(model).eval()
     with torch.no_grad():
@@ -392,7 +394,7 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
         input_names=["tokens"], output_names=["bert_dur", "d_en", "t_en"],
         dynamic_axes={"tokens": {1: "N"}, "bert_dur": {1: "N"},
                       "d_en": {2: "N"}, "t_en": {2: "N"}},
-        opset_version=opset, do_constant_folding=True)
+        opset_version=opset, do_constant_folding=True, dynamo=False)
     print("exported encoder.onnx")
 
     # ---- 2. diffusion ----
@@ -405,7 +407,7 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
         input_names=["x", "sigma", "bert_dur", "embedding_scale"],
         output_names=["denoised"],
         dynamic_axes={"bert_dur": {1: "N"}},
-        opset_version=opset, do_constant_folding=True)
+        opset_version=opset, do_constant_folding=True, dynamo=False)
     print("exported diffusion.onnx")
 
     # ---- 3. predictor ----
@@ -417,7 +419,7 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
         pred, (d_en, s), os.path.join(out_dir, "predictor.onnx"),
         input_names=["d_en", "s"], output_names=["d", "duration"],
         dynamic_axes={"d_en": {2: "N"}, "d": {1: "N"}, "duration": {1: "N"}},
-        opset_version=opset, do_constant_folding=True)
+        opset_version=opset, do_constant_folding=True, dynamo=False)
     print("exported predictor.onnx")
 
     # ---- 4. decoder ----
@@ -432,7 +434,7 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
         input_names=["d", "t_en", "s", "ref", "aln"], output_names=["audio"],
         dynamic_axes={"d": {1: "N"}, "t_en": {2: "N"}, "aln": {1: "N", 2: "T"},
                       "audio": {1: "L"}},
-        opset_version=opset, do_constant_folding=True)
+        opset_version=opset, do_constant_folding=True, dynamo=False)
     print("exported decoder.onnx")
 
     meta = {
