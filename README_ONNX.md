@@ -45,6 +45,13 @@ python onnx_export.py \
   -o G:/tts/StyleTTS2-models/RasaEri/onnx
 ```
 
+`sigma_data` is read from the checkpoint (from the config if the checkpoint has
+none) and is a constant in `diffusion.onnx`, so export again if it changes, e.g.
+after running `compute_sigma_data.py`.
+
+PyTorch's older TorchScript-based exporter is used by default. Add `--dynamo` for
+the new one (needs `pip install onnxscript`; opset 18 instead of 17).
+
 ## Run
 
 CLI (does its own phonemization + auto-filler for short inputs):

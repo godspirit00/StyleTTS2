@@ -220,6 +220,18 @@ def build_model(config_path, weights_path, plbert_dir):
                 model[key].load_state_dict(sd, strict=False)
             print("%s loaded" % key)
 
+    # sigma_data must be the value the style denoiser was trained with. It becomes a constant in diffusion.onnx.
+    dist = args.diffusion.dist
+    sigma_data = params_whole.get("sigma_data")
+    if sigma_data is None:
+        sigma_data = dist.sigma_data
+        if dist.get("estimate_sigma_data", False):
+            print("WARNING: no sigma_data in the checkpoint, using %s from the config%s. A wrong value makes the speech "
+                  "noisy; compute_sigma_data.py computes it from the training recordings and saves it in the checkpoint."
+                  % (sigma_data, " (the untrained placeholder!)" if sigma_data == 0.2 else ""))
+    diffusion.diffusion.sigma_data = float(sigma_data)
+    print("sigma_data: %.4f" % float(sigma_data))
+
     for key in model:
         model[key].eval()
         model[key].to("cpu")
@@ -342,7 +354,22 @@ class DecoderONNX(nn.Module):
         return out.squeeze(1)
 
 
-def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
+def _export_onnx(module, args, path, input_names, output_names, dynamic_axes, opset, dynamo):
+    """dynamo selects the torch.export-based exporter (the default since PyTorch 2.9), else the TorchScript-based one."""
+    if dynamo:
+        # Not dynamic_axes: this exporter matches them to the inputs by position, not by name.
+        kwargs = dict(dynamic_shapes=tuple(dynamic_axes.get(name, {}) for name in input_names),
+                      external_data=False)
+    else:
+        kwargs = dict(dynamic_axes=dynamic_axes, do_constant_folding=True)
+    torch.onnx.export(module, args, path, input_names=input_names, output_names=output_names,
+                      opset_version=opset, dynamo=dynamo, **kwargs)
+    print("exported", os.path.basename(path))
+
+
+def export(config_path, weights_path, out_dir, plbert_dir, opset=None, dynamo=False):
+    if opset is None:
+        opset = 18 if dynamo else 17  # the dynamo exporter produces 18, and converting that to 17 fails
     os.makedirs(out_dir, exist_ok=True)
     _patch_rnn_pack()
     _patch_duration_encoder()
@@ -375,38 +402,35 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
     enc = EncoderONNX(model).eval()
     with torch.no_grad():
         bert_dur, d_en, t_en = enc(tokens)
-    torch.onnx.export(
+    _export_onnx(
         enc, (tokens,), os.path.join(out_dir, "encoder.onnx"),
         input_names=["tokens"], output_names=["bert_dur", "d_en", "t_en"],
         dynamic_axes={"tokens": {1: "N"}, "bert_dur": {1: "N"},
                       "d_en": {2: "N"}, "t_en": {2: "N"}},
-        opset_version=opset, do_constant_folding=True)
-    print("exported encoder.onnx")
+        opset=opset, dynamo=dynamo)
 
     # ---- 2. diffusion ----
     diff = DiffusionONNX(model).eval()
     x_noisy = torch.randn(1, 1, style_dim * 2)
     sigma = torch.tensor([1.0], dtype=torch.float32)
     scale = torch.tensor([1.0], dtype=torch.float32)
-    torch.onnx.export(
+    _export_onnx(
         diff, (x_noisy, sigma, bert_dur, scale), os.path.join(out_dir, "diffusion.onnx"),
         input_names=["x", "sigma", "bert_dur", "embedding_scale"],
         output_names=["denoised"],
         dynamic_axes={"bert_dur": {1: "N"}},
-        opset_version=opset, do_constant_folding=True)
-    print("exported diffusion.onnx")
+        opset=opset, dynamo=dynamo)
 
     # ---- 3. predictor ----
     s = torch.randn(1, style_dim)
     pred = PredictorONNX(model).eval()
     with torch.no_grad():
         d, duration = pred(d_en, s)
-    torch.onnx.export(
+    _export_onnx(
         pred, (d_en, s), os.path.join(out_dir, "predictor.onnx"),
         input_names=["d_en", "s"], output_names=["d", "duration"],
         dynamic_axes={"d_en": {2: "N"}, "d": {1: "N"}, "duration": {1: "N"}},
-        opset_version=opset, do_constant_folding=True)
-    print("exported predictor.onnx")
+        opset=opset, dynamo=dynamo)
 
     # ---- 4. decoder ----
     T = 60
@@ -415,13 +439,12 @@ def export(config_path, weights_path, out_dir, plbert_dir, opset=17):
     for i in range(n):
         aln[0, i, (i * T // n):((i + 1) * T // n)] = 1
     dec = DecoderONNX(model, hifigan_shift).eval()
-    torch.onnx.export(
+    _export_onnx(
         dec, (d, t_en, s, ref, aln), os.path.join(out_dir, "decoder.onnx"),
         input_names=["d", "t_en", "s", "ref", "aln"], output_names=["audio"],
         dynamic_axes={"d": {1: "N"}, "t_en": {2: "N"}, "aln": {1: "N", 2: "T"},
                       "audio": {1: "L"}},
-        opset_version=opset, do_constant_folding=True)
-    print("exported decoder.onnx")
+        opset=opset, dynamo=dynamo)
 
     meta = {
         "multispeaker": bool(args.multispeaker),
@@ -454,6 +477,7 @@ if __name__ == "__main__":
     p.add_argument("-w", required=True, help="path to checkpoint .pth")
     p.add_argument("-o", default="onnx_out", help="output directory")
     p.add_argument("--plbert", default="Utils/PLBERT", help="fallback PLBERT dir")
-    p.add_argument("--opset", type=int, default=17)
+    p.add_argument("--opset", type=int, default=None, help="default: 17, or 18 with --dynamo")
+    p.add_argument("--dynamo", action="store_true", help="use the new torch.export-based exporter (needs onnxscript)")
     args = p.parse_args()
-    export(args.c, args.w, args.o, args.plbert, args.opset)
+    export(args.c, args.w, args.o, args.plbert, args.opset, args.dynamo)
